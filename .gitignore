@@ -4,6 +4,7 @@ cka-lab/cka-lab-key.pub
 
 # Generated cloud-init seed ISOs
 cka-lab/seeds/
+cka-lab/exam/exam-seeds/
 
 # Base disk images (multi-GB, rebuilt by build-*.sh)
 base-images/

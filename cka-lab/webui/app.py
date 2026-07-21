@@ -4,6 +4,7 @@
 import glob
 import json
 import os
+import re
 import subprocess
 import threading
 
@@ -20,8 +21,20 @@ K8S_PREV_IMAGE  = os.path.join(BASE_DIR, "ubuntu-22.04-cka-k8s-prev.qcow2")
 BASE_IMAGE      = os.path.join(BASE_DIR, "ubuntu-22.04-cka-base.qcow2")
 
 CONTROL_IP = "192.168.100.10"
+# UserKnownHostsFile=/dev/null: host keys regenerate on every re-clone, so a
+# pinned known_hosts entry would break SSH after a rebuild.
 SSH_BASE   = ["ssh", "-i", KEY_FILE, "-o", "StrictHostKeyChecking=no",
+              "-o", "UserKnownHostsFile=/dev/null",
               "-o", "ConnectTimeout=5", "-o", "BatchMode=yes"]
+
+# --- Sample-exam environments (exam/ kit, isolated cka-exam network) ---------
+EXAM_DIR = os.path.join(SCRIPT_DIR, "exam")
+EXAMS = {
+    "1": {"nodes": ["control1", "control2", "control3", "worker1", "worker2"],
+          "primary_ip": "192.168.101.11", "label": "5-node HA"},
+    "2": {"nodes": ["control", "worker1", "worker2"],
+          "primary_ip": "192.168.101.21", "label": "3-node"},
+}
 
 TASKS = [
     {
@@ -162,6 +175,7 @@ _lock        = threading.Lock()
 _running     = False
 _job_name    = ""
 _output: list[dict] = []   # {"type": "step"|"line"|"error"|"done", "text": "..."}
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")   # strip color/clear codes for the log panel
 
 
 def _emit(msg: dict):
@@ -191,7 +205,7 @@ def start_job(name: str, steps: list[tuple]) -> tuple[bool, str]:
                     text=True, cwd=SCRIPT_DIR, env=env, bufsize=1
                 )
                 for line in proc.stdout:
-                    _emit({"type": "line", "text": line})
+                    _emit({"type": "line", "text": _ANSI.sub("", line)})
                 proc.wait()
                 if proc.returncode != 0:
                     _emit({"type": "error",
@@ -238,17 +252,17 @@ def vm_states() -> list[dict]:
     return result
 
 
-def network_active() -> bool:
+def network_active(name: str = "cka-lab") -> bool:
     try:
         out = _run(VIRSH + ["net-list"])
-        return "cka-lab" in out and "active" in out
+        return any(name in line and "active" in line for line in out.splitlines())
     except Exception:
         return False
 
 
-def k8s_state() -> dict | None:
+def k8s_state(control_ip: str = CONTROL_IP) -> dict | None:
     try:
-        nodes_raw = _run(SSH_BASE + [f"ubuntu@{CONTROL_IP}",
+        nodes_raw = _run(SSH_BASE + [f"ubuntu@{control_ip}",
                                      "kubectl get nodes --no-headers"])
         nodes = []
         for line in nodes_raw.strip().splitlines():
@@ -260,7 +274,7 @@ def k8s_state() -> dict | None:
         return None
 
     try:
-        pods_raw = _run(SSH_BASE + [f"ubuntu@{CONTROL_IP}",
+        pods_raw = _run(SSH_BASE + [f"ubuntu@{control_ip}",
                                     "kubectl get pods -A --no-headers"], timeout=10)
         lines = [l for l in pods_raw.strip().splitlines() if l]
         total     = len(lines)
@@ -270,6 +284,42 @@ def k8s_state() -> dict | None:
         total = not_ready = 0
 
     return {"nodes": nodes, "pods_total": total, "pods_not_ready": not_ready}
+
+
+def _all_domains() -> dict:
+    """name -> 'running' | 'off' | 'other' for every defined libvirt domain."""
+    try:
+        raw = _run(VIRSH + ["list", "--all"])
+    except Exception:
+        return {}
+    doms = {}
+    for line in raw.splitlines()[2:]:
+        parts = line.split()
+        if len(parts) >= 3:
+            state = " ".join(parts[2:])
+            doms[parts[1]] = ("running" if "running" in state
+                              else "off" if "shut off" in state else "other")
+    return doms
+
+
+def exam_status() -> dict:
+    """Which sample exam (if any) is provisioned, plus its node/cluster state."""
+    doms = _all_domains()
+    # Disambiguate by the control-node names (worker1/worker2 are shared).
+    active = "1" if "control1" in doms else "2" if "control" in doms else None
+    if active is None:
+        return {"active": None, "network": network_active("cka-exam")}
+    cfg = EXAMS[active]
+    vms = [{"name": n, "state": doms.get(n, "absent")} for n in cfg["nodes"]]
+    control_up = doms.get(cfg["nodes"][0]) == "running"
+    return {
+        "active":     active,
+        "label":      cfg["label"],
+        "primary_ip": cfg["primary_ip"],
+        "network":    network_active("cka-exam"),
+        "vms":        vms,
+        "k8s":        k8s_state(cfg["primary_ip"]) if control_up else None,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -297,6 +347,7 @@ def api_status():
                     "base":     os.path.exists(BASE_IMAGE)},
         "job":     {"running": _running, "name": _job_name},
         "tasks":   TASKS,
+        "exam":    exam_status(),
     })
 
 
@@ -325,11 +376,12 @@ def api_provision():
     job_name = f"New cluster ({image} image)"
 
     steps = [
-        ("Destroying existing cluster",  ["bash", "teardown.sh"],       {"YES": "1"}),
-        ("Setting up network",           ["bash", "01-network.sh"],      {}),
-        ("Generating cloud-init seeds",  ["bash", "02-cloud-init.sh"],   {}),
-        ("Provisioning VMs",             ["bash", "03-vms.sh"],          vm_env),
-        ("Installing Kubernetes",        ["bash", "04-kubernetes.sh"],   {}),
+        ("Destroying existing cluster",  ["bash", "teardown.sh"],           {"YES": "1"}),
+        ("Destroying any exam VMs",      ["bash", "exam/teardown-exam.sh"], {}),
+        ("Setting up network",           ["bash", "01-network.sh"],          {}),
+        ("Generating cloud-init seeds",  ["bash", "02-cloud-init.sh"],       {}),
+        ("Provisioning VMs",             ["bash", "03-vms.sh"],              vm_env),
+        ("Installing Kubernetes",        ["bash", "04-kubernetes.sh"],       {}),
     ]
     ok, msg = start_job(job_name, steps)
     return (jsonify({"status": "started"}) if ok
@@ -338,8 +390,43 @@ def api_provision():
 
 @app.route("/api/destroy", methods=["POST"])
 def api_destroy():
-    ok, msg = start_job("Destroy cluster",
-                        [("Destroying cluster", ["bash", "teardown.sh"], {"YES": "1"})])
+    ok, msg = start_job("Destroy everything", [
+        ("Destroying base lab",  ["bash", "teardown.sh"],           {"YES": "1"}),
+        ("Destroying exam VMs",  ["bash", "exam/teardown-exam.sh"], {}),
+    ])
+    return (jsonify({"status": "started"}) if ok
+            else (jsonify({"error": msg}), 409))
+
+
+@app.route("/api/exam/provision", methods=["POST"])
+def api_exam_provision():
+    data = request.get_json(silent=True) or {}
+    exam = str(data.get("exam", "1"))
+    if exam not in EXAMS:
+        return jsonify({"error": f"Unknown exam '{exam}'"}), 400
+    label = EXAMS[exam]["label"]
+    steps = [
+        ("Destroying base lab",          ["bash", "teardown.sh"],           {"YES": "1"}),
+        ("Destroying any exam VMs",      ["bash", "exam/teardown-exam.sh"], {}),
+        (f"Provisioning Sample Exam {exam} ({label})",
+         ["bash", "exam/provision-exam.sh"], {"EXAM": exam}),
+    ]
+    ok, msg = start_job(f"Sample Exam {exam} ({label})", steps)
+    return (jsonify({"status": "started"}) if ok
+            else (jsonify({"error": msg}), 409))
+
+
+@app.route("/api/exam/grade", methods=["POST"])
+def api_exam_grade():
+    data = request.get_json(silent=True) or {}
+    exam = str(data.get("exam", "1"))
+    if exam not in EXAMS:
+        return jsonify({"error": f"Unknown exam '{exam}'"}), 400
+    ip = EXAMS[exam]["primary_ip"]
+    cmd = SSH_BASE + [f"ubuntu@{ip}",
+                      f"cd ~/cka && bash exam{exam}-grade.sh 2>&1"]
+    ok, msg = start_job(f"Grading Sample Exam {exam}",
+                        [(f"Running exam{exam}-grade.sh on {ip}", cmd, {})])
     return (jsonify({"status": "started"}) if ok
             else (jsonify({"error": msg}), 409))
 
@@ -587,9 +674,20 @@ HTML = r"""<!DOCTYPE html>
       </div>
     </div>
 
+    <!-- Sample Exams -->
+    <div class="card">
+      <div class="card-title">Sample Exams</div>
+      <div id="exam-status" style="font-size:12px;color:var(--muted);margin-bottom:12px;">No exam running</div>
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        <button class="btn-primary" id="btn-exam1" onclick="doExam('1')">Provision Exam 1 · 5-node HA</button>
+        <button class="btn-primary" id="btn-exam2" onclick="doExam('2')">Provision Exam 2 · 3-node</button>
+        <button class="btn-success hidden" id="btn-grade" onclick="doGrade()">▸ Run Grader</button>
+      </div>
+    </div>
+
     <!-- VMs -->
     <div class="card">
-      <div class="card-title">Virtual Machines</div>
+      <div class="card-title" id="vm-card-title">Virtual Machines</div>
       <div id="vm-list">Loading…</div>
     </div>
 
@@ -666,10 +764,27 @@ function doProvision() {
 
 function askDestroy() {
   askConfirm(
-    "Destroy cluster?",
-    "This will destroy all 3 VMs and the cka-lab network. Base images are NOT removed.",
+    "Destroy everything?",
+    "This tears down the base lab AND any sample-exam VMs. Base images are NOT removed.",
     () => post("/api/destroy", {})
   );
+}
+
+function doExam(n) {
+  const label = n === "1"
+    ? "Sample Exam 1 — 5 nodes, real 3-control-plane HA"
+    : "Sample Exam 2 — 3 nodes";
+  askConfirm(
+    "Provision " + label + "?",
+    "This tears down the base lab and any other exam, then builds a pre-configured running cluster (~4–6 min). Note: Exam 1 HA is RAM-tight on this host.",
+    () => post("/api/exam/provision", { exam: n })
+  );
+}
+
+function doGrade() {
+  const ex = status.exam && status.exam.active;
+  if (!ex) { alert("No exam is running."); return; }
+  post("/api/exam/grade", { exam: ex });
 }
 
 // ---------------------------------------------------------------------------
@@ -838,6 +953,30 @@ function stateColor(s) {
 function renderStatus() {
   const jobRunning = status.job && status.job.running;
 
+  // When a sample exam is provisioned, the left cards + pills reflect IT
+  // (the base lab is down). Otherwise they reflect the base lab.
+  const ex = (status.exam && status.exam.active) ? status.exam : null;
+  const vmSource  = ex ? (ex.vms || []) : (status.vms || []);
+  const k8sSource = ex ? ex.k8s : status.k8s;
+
+  // Sample Exams card
+  const examStatusEl = document.getElementById("exam-status");
+  const gradeBtn = document.getElementById("btn-grade");
+  if (ex) {
+    const ready = ex.k8s ? ex.k8s.nodes.filter(n => n.status === "Ready").length : 0;
+    const tot   = ex.k8s ? ex.k8s.nodes.length : (ex.vms ? ex.vms.length : 0);
+    examStatusEl.innerHTML =
+      `<span class="dot green"></span> <b>Exam ${ex.active}</b> active (${ex.label}) — ${ready}/${tot} nodes Ready`
+      + `<div style="margin-top:6px;font-size:11px;line-height:1.5;">ssh <code>ubuntu@${ex.primary_ip}</code><br>tasks in <code>~/cka</code></div>`;
+    gradeBtn.classList.toggle("hidden", !ex.k8s);
+  } else {
+    examStatusEl.textContent = "No exam running";
+    gradeBtn.classList.add("hidden");
+  }
+  document.getElementById("btn-exam1").disabled = jobRunning;
+  document.getElementById("btn-exam2").disabled = jobRunning;
+  gradeBtn.disabled = jobRunning;
+
   // Header job indicator
   const ind = document.getElementById("job-indicator");
   if (jobRunning) {
@@ -853,41 +992,44 @@ function renderStatus() {
 
   // Header pills
   const pills = document.getElementById("header-pills");
-  if (status.vms) {
-    const running = status.vms.filter(v => v.state === "running").length;
-    const total   = status.vms.length;
-    const vmColor = running === total ? "green" : running === 0 ? "gray" : "yellow";
-    pills.innerHTML = `<span class="pill ${vmColor}">VMs ${running}/${total}</span>`;
-    if (status.k8s) {
-      const readyNodes = status.k8s.nodes.filter(n => n.status === "Ready").length;
-      const nTotal     = status.k8s.nodes.length;
+  {
+    let html = "";
+    if (ex) html += `<span class="pill green">Exam ${ex.active}</span>`;
+    const running = vmSource.filter(v => v.state === "running").length;
+    const total   = vmSource.length;
+    const vmColor = total === 0 ? "gray" : running === total ? "green" : running === 0 ? "gray" : "yellow";
+    html += `<span class="pill ${vmColor}">VMs ${running}/${total}</span>`;
+    if (k8sSource) {
+      const readyNodes = k8sSource.nodes.filter(n => n.status === "Ready").length;
+      const nTotal     = k8sSource.nodes.length;
       const nColor     = readyNodes === nTotal ? "green" : readyNodes === 0 ? "red" : "yellow";
-      pills.innerHTML += `<span class="pill ${nColor}">Nodes ${readyNodes}/${nTotal} Ready</span>`;
-      if (status.k8s.pods_not_ready > 0) {
-        pills.innerHTML += `<span class="pill yellow">⚠ ${status.k8s.pods_not_ready} pods pending</span>`;
-      } else {
-        pills.innerHTML += `<span class="pill green">Pods OK</span>`;
-      }
+      html += `<span class="pill ${nColor}">Nodes ${readyNodes}/${nTotal} Ready</span>`;
+      html += k8sSource.pods_not_ready > 0
+        ? `<span class="pill yellow">⚠ ${k8sSource.pods_not_ready} pods pending</span>`
+        : `<span class="pill green">Pods OK</span>`;
     } else if (running > 0) {
-      pills.innerHTML += `<span class="pill yellow">k8s not ready</span>`;
+      html += `<span class="pill yellow">k8s not ready</span>`;
     }
+    pills.innerHTML = html;
   }
 
   // VMs
+  document.getElementById("vm-card-title").textContent =
+    ex ? `Virtual Machines · Exam ${ex.active}` : "Virtual Machines";
   const vmList = document.getElementById("vm-list");
-  if (status.vms) {
-    vmList.innerHTML = status.vms.map(v => `
+  vmList.innerHTML = vmSource.length
+    ? vmSource.map(v => `
       <div class="vm-item">
         <span class="dot ${stateColor(v.state)}"></span>
         <span class="vm-name">${v.name}</span>
         <span class="vm-state">${v.state}</span>
-      </div>`).join("");
-  }
+      </div>`).join("")
+    : `<span style="color:var(--muted);font-size:12px;">No VMs</span>`;
 
   // K8s
   const k8sInfo = document.getElementById("k8s-info");
-  if (status.k8s && status.k8s.nodes.length) {
-    const nodes = status.k8s.nodes;
+  if (k8sSource && k8sSource.nodes.length) {
+    const nodes = k8sSource.nodes;
     k8sInfo.innerHTML = nodes.map(n => {
       const dot   = n.status === "Ready" ? "green" : "red";
       const badge = n.role.includes("control") ? `<span class="badge cp">control</span>` : "";
@@ -898,9 +1040,9 @@ function renderStatus() {
         <span class="badge ver">${n.version}</span>
       </div>`;
     }).join("");
-    const pColor = status.k8s.pods_not_ready > 0 ? "warn" : "";
+    const pColor = k8sSource.pods_not_ready > 0 ? "warn" : "";
     k8sInfo.innerHTML += `<div class="pods-line">
-      Pods: <span class="${pColor}">${status.k8s.pods_total - status.k8s.pods_not_ready}/${status.k8s.pods_total} running</span>
+      Pods: <span class="${pColor}">${k8sSource.pods_total - k8sSource.pods_not_ready}/${k8sSource.pods_total} running</span>
     </div>`;
   } else {
     k8sInfo.innerHTML = `<span style="color:var(--muted);font-size:12px;">Not running</span>`;
@@ -933,18 +1075,35 @@ function renderStatus() {
   const grid = document.getElementById("tasks-grid");
   if (status.tasks) {
     status.tasks.forEach(t => allTasks[t.id] = t);
-    const disabled = jobRunning;
-    grid.innerHTML = status.tasks.map(t => `
-      <div class="task-card ${disabled ? "disabled" : ""}" data-task-id="${t.id}">
-        <div class="task-num">Task ${t.id}</div>
-        <div class="task-name">${t.name}</div>
-        <div class="task-desc">${t.desc}</div>
-      </div>`).join("");
+    if (ex) {
+      // Sample exam active: the custom lab tasks target the base lab's cka-*
+      // nodes, so they don't apply. Point the user at the exam + grader instead.
+      grid.innerHTML =
+        `<div class="no-cluster-warn" style="grid-column:1/-1;line-height:1.6;">`
+        + `<b>Sample Exam ${ex.active}</b> is active. The lab tasks below target the base lab `
+        + `(cka-* nodes) and are disabled. Solve the exam tasks on the control node `
+        + `(<code>ssh ubuntu@${ex.primary_ip}</code>, files in <code>~/cka/labs/</code>), `
+        + `then click <b>Run Grader</b> in the Sample Exams panel.</div>`
+        + status.tasks.map(t => `
+          <div class="task-card disabled" data-task-id="${t.id}">
+            <div class="task-num">Task ${t.id}</div>
+            <div class="task-name">${t.name}</div>
+            <div class="task-desc">${t.desc}</div>
+          </div>`).join("");
+    } else {
+      const disabled = jobRunning;
+      grid.innerHTML = status.tasks.map(t => `
+        <div class="task-card ${disabled ? "disabled" : ""}" data-task-id="${t.id}">
+          <div class="task-num">Task ${t.id}</div>
+          <div class="task-name">${t.name}</div>
+          <div class="task-desc">${t.desc}</div>
+        </div>`).join("");
 
-    // read status.k8s live at click time so stale renders never lie
-    grid.querySelectorAll(".task-card:not(.disabled)").forEach(el => {
-      el.addEventListener("click", () => openTask(el.dataset.taskId, !!status.k8s));
-    });
+      // read status.k8s live at click time so stale renders never lie
+      grid.querySelectorAll(".task-card:not(.disabled)").forEach(el => {
+        el.addEventListener("click", () => openTask(el.dataset.taskId, !!status.k8s));
+      });
+    }
   }
 
   // Buttons
