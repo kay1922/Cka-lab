@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Jump-host front end for ./lab: sends the command to the lab agent on the VM and streams its output.
+#   lab start 3 · lab random net · lab check 3 · lab clean 3 · lab list · lab status · lab exam new 10
+RPC=/opt/cka/rpc
+if [[ $# -eq 0 || "$1" =~ ^(-h|--help|help)$ ]]; then
+  cat <<'EOF'
+Команды лаборатории из терминала:
+  lab list                     список задач
+  lab start N                  выдать задачу N
+  lab random [ts|arch|net|work|storage]   случайная задача
+  lab task N                   условие задачи N (или: question)
+  lab check N                  проверить решение
+  lab clean N                  убрать задачу
+  lab status                   состояние кластера и активные задачи
+  lab exam new [K] | status | end    режим экзамена
+Подсказки: hint [N]. Решение — у экзаменатора.
+EOF
+  exit 0
+fi
+[[ -d "$RPC/req" ]] || { echo "Нет связи с лабораторией (каталог $RPC не смонтирован)." >&2; exit 1; }
+id="$(date +%s%N)-$$"
+printf '%s\n' "$@" >"$RPC/req/.$id" && mv "$RPC/req/.$id" "$RPC/req/$id"
+out="$RPC/resp/$id.out" done="$RPC/resp/$id.done"
+# wait for the agent to pick the request up
+for _ in $(seq 1 20); do [[ -e "$out" ]] && break; sleep 0.5; done
+if [[ ! -e "$out" ]]; then
+  rm -f "$RPC/req/$id"
+  echo "Агент лаборатории не отвечает. На VM: ./lab agent (или systemctl --user restart cka-lab-agent)." >&2
+  exit 1
+fi
+pos=0
+while :; do
+  size=$(stat -c %s "$out" 2>/dev/null || echo 0)
+  if (( size > pos )); then tail -c +$((pos + 1)) "$out" | head -c $((size - pos)); pos=$size; fi
+  if [[ -e "$done" ]]; then
+    size=$(stat -c %s "$out"); (( size > pos )) && tail -c +$((pos + 1)) "$out"
+    rc=$(cat "$done"); rm -f "$out" "$done"; exit "$rc"
+  fi
+  sleep 0.3
+done

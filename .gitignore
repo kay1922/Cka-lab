@@ -1,25 +1,12 @@
-# SSH keypair — never commit private keys
-cka-lab/cka-lab-key
-cka-lab/cka-lab-key.pub
+# Runtime state: results, logs, active tasks, rendered questions/hints, agent RPC, caches
+.state/
+# Files the student edits during tasks (mounted into the jump host as ~/work)
+work/
 
-# Generated cloud-init seed ISOs
-cka-lab/seeds/
-cka-lab/exam/exam-seeds/
-
-# Base disk images (multi-GB, rebuilt by build-*.sh)
-base-images/
-*.qcow2
-
-# Ubuntu installer ISO
-*.iso
-
-# Local kubeconfig copied off the control plane
-cka-lab/kubeconfig
-
-# Python bytecode (web UI)
-__pycache__/
-*.pyc
-
-# Claude Code local settings and project memory
+# Claude Code local settings and project notes (kept local by choice)
 .claude/
 CLAUDE.md
+IDEA.md
+
+__pycache__/
+*.pyc

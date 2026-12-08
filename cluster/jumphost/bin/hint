@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Staged hints for issued tasks. Each call reveals one more level.
+#   hint     — for the most recently issued task
+#   hint N   — for task N
+H=/opt/cka/hints P=/opt/cka/progress Q=/opt/cka/questions
+if [[ -n "${1:-}" ]]; then
+  n=$(printf '%02d' "$((10#$1))")
+else
+  last=$(ls -t "$Q"/*.txt 2>/dev/null | head -1)
+  [[ -n "$last" ]] || { echo "Активных задач нет."; exit 1; }
+  n=$(basename "$last" .txt)
+fi
+[[ -f "$Q/$n.txt" ]] || { echo "Задача $((10#$n)) не выдана." >&2; exit 1; }
+total=$(ls "$H/$n".* 2>/dev/null | wc -l)
+(( total > 0 )) || { echo "Для задачи $((10#$n)) подсказок нет." >&2; exit 1; }
+used=$(cat "$P/$n.hints" 2>/dev/null || echo 0)
+if (( used < total )); then used=$((used + 1)); echo "$used" > "$P/$n.hints"; fi
+for (( i = 1; i <= used; i++ )); do
+  printf '\e[1mПодсказка %d/%d к задаче %d\e[0m\n' "$i" "$total" "$((10#$n))"
+  cat "$H/$n.$i"; echo
+done
+if (( used >= total )); then echo "Подсказок больше нет. Решение покажет экзаменатор (./lab solution $((10#$n)))."
+else echo "Следующий уровень: hint${1:+ $1}"; fi

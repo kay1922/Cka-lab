@@ -1,0 +1,534 @@
+#!/usr/bin/env bash
+# CKA practice lab on kind. See README.md / CLAUDE.md.
+set -uo pipefail
+LAB_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+# shellcheck source=lib/common.sh
+source "$LAB_DIR/lib/common.sh"
+
+usage() {
+  cat <<EOF
+Использование: ./lab <команда>
+
+  up              создать кластер kind-${CLUSTER} (Calico, metrics-server, Gateway API CRD)
+  down            удалить кластер
+  reset           down + up, сбросить активные задачи
+  status          состояние кластера и активные задачи
+  list            список задач и последние результаты
+  start N         подготовить задачу N и показать условие
+  random [раздел] случайная задача (сначала нерешённые); раздел: ts|arch|net|work|storage
+  task N          показать условие задачи N ещё раз
+  check N         проверить решение задачи N
+  hint N          следующая подсказка (3 уровня; каждый вызов открывает ещё один)
+  solution N      решение
+  clean N         убрать следы задачи N
+  exam [new [K] [--with-upgrade] | status | end]
+                  режим экзамена (K задач, пропорционально весам разделов)
+  agent [stop]    запустить/остановить агент, через который jump-хост выполняет команды lab
+  shell           терминал как на экзамене (jump-хост: k, completion, jq, yq, tmux;
+                  ssh controlplane / ssh node01 → sudo -i)
+  ssh cp|w        зайти в ноду сразу под root (служебный вход)
+EOF
+}
+
+# ---- task loading -----------------------------------------------------------
+task_file() {
+  local n; n=$(printf '%02d' "$((10#$1))") || return 1
+  compgen -G "$LAB_DIR/tasks/${n}-*.sh" | head -1
+}
+
+load_task() {
+  [[ "${1:-}" =~ ^[0-9]+$ ]] || die "Нужен номер задачи"
+  local f; f="$(task_file "$1")"
+  [[ -n "$f" ]] || die "Задача $1 не найдена"
+  unset -f task setup check hint solution cleanup
+  TITLE=""; DOMAIN=""; WEIGHT=1; SUMMARY=""; DISRUPTIVE=0; BROKEN=""
+  N=$(printf '%02d' "$((10#$1))")
+  NS="t${N}"
+  TASK_FILE="$f"
+  # shellcheck source=/dev/null
+  source "$f"
+  for fn in task setup check hint solution cleanup; do
+    declare -F "$fn" >/dev/null || die "В $f нет функции $fn"
+  done
+}
+
+all_task_numbers() {
+  local f; for f in "$LAB_DIR"/tasks/[0-9][0-9]-*.sh; do basename "$f" | cut -c1-2; done
+}
+
+# run_fn <fn> — run a task function in a fresh bash with errexit.
+# (A plain "( set -e; fn )" is useless inside if/||: bash then ignores errexit.)
+run_fn() {
+  N="$N" NS="$NS" TASK_FILE="$TASK_FILE" LAB_DIR="$LAB_DIR" bash -c '
+    set -eo pipefail
+    source "$LAB_DIR/lib/common.sh"
+    source "$TASK_FILE"
+    '"$1"
+}
+
+header() {
+  echo "${c_bold}━━━ Задача $N: $TITLE${c_off}"
+  echo "${c_dim}Раздел: $DOMAIN · вес: $WEIGHT · namespace: $NS · контекст: $CTX${c_off}"
+  [[ -n "$BROKEN" ]] && echo "${c_yel}⚠ $BROKEN${c_off}"
+  echo
+}
+
+need_cluster() {
+  cluster_exists || die "Кластера нет. Запусти ./lab up"
+}
+
+log_of() { echo "$STATE/logs/$N.log"; }
+
+# ---- cluster lifecycle ------------------------------------------------------
+cmd_up() {
+  local cache="$STATE/cache"; mkdir -p "$cache"
+  if ! cluster_exists; then
+    info "Создаю кластер $CLUSTER ($NODE_IMAGE)…"
+    kind create cluster --name "$CLUSTER" --image "$NODE_IMAGE" \
+      --config "$LAB_DIR/cluster/kind.yaml" || die "kind create cluster не удался"
+  else
+    info "Кластер $CLUSTER уже есть, довожу аддоны"
+  fi
+  # Protect other workloads on this host: cap node containers.
+  docker update --cpus 2 --memory 3g --memory-swap 4g "$CP" >/dev/null || warn "не удалось ограничить $CP"
+  docker update --cpus 2 --memory 2560m --memory-swap 3584m "$W" >/dev/null || warn "не удалось ограничить $W"
+
+  info "Ставлю vim/less/bash-completion в ноды…"
+  local node name
+  for node in "$CP" "$W"; do
+    [[ "$node" == "$CP" ]] && name=controlplane || name=node01
+    on "$node" "command -v sshd >/dev/null && command -v vim >/dev/null && command -v sudo >/dev/null || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq vim nano less bash-completion sudo openssh-server >/dev/null)" \
+      || warn "apt в $node не удался (нет сети?)"
+    on "$node" "id candidate >/dev/null 2>&1 || useradd -m -s /bin/bash candidate
+      echo 'candidate ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/candidate && chmod 440 /etc/sudoers.d/candidate
+      grep -q cka-lab /home/candidate/.bashrc || printf '%s\\n' '# cka-lab' \"PS1='candidate@${name}:\\w\\$ '\" >> /home/candidate/.bashrc
+      systemctl enable --now ssh >/dev/null 2>&1 || systemctl enable --now sshd >/dev/null 2>&1"
+    on "$node" "grep -q cka-lab /root/.bashrc 2>/dev/null || cat >>/root/.bashrc <<'EOF'
+# cka-lab
+PS1='root@${name}:\w# '
+export KUBECONFIG=/etc/kubernetes/admin.conf
+alias k=kubectl
+source /usr/share/bash-completion/bash_completion 2>/dev/null
+command -v kubectl >/dev/null && source <(kubectl completion bash) && complete -o default -F __start_kubectl k
+EOF"
+  done
+
+  info "Calico $CALICO_VERSION…"
+  [[ -s "$cache/calico-$CALICO_VERSION.yaml" ]] || curl -fsSL \
+    "https://raw.githubusercontent.com/projectcalico/calico/$CALICO_VERSION/manifests/calico.yaml" \
+    -o "$cache/calico-$CALICO_VERSION.yaml" || die "не скачался calico.yaml"
+  sed -e 's|# - name: CALICO_IPV4POOL_CIDR|- name: CALICO_IPV4POOL_CIDR|' \
+      -e 's|#   value: "192.168.0.0/16"|  value: "10.244.0.0/16"|' \
+      "$cache/calico-$CALICO_VERSION.yaml" | k apply -f - >/dev/null || die "Calico не применился"
+  k -n kube-system rollout status ds/calico-node --timeout=300s || die "calico-node не поднялся"
+  k wait node --all --for=condition=Ready --timeout=180s >/dev/null || die "ноды не Ready"
+
+  info "metrics-server $METRICS_SERVER_VERSION…"
+  k apply -f "https://github.com/kubernetes-sigs/metrics-server/releases/download/$METRICS_SERVER_VERSION/components.yaml" >/dev/null \
+    || die "metrics-server не применился"
+  if ! k -n kube-system get deploy metrics-server -o jsonpath='{.spec.template.spec.containers[0].args}' | grep -q kubelet-insecure-tls; then
+    k -n kube-system patch deploy metrics-server --type=json \
+      -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]' >/dev/null
+  fi
+
+  info "Gateway API $GATEWAY_API_VERSION (standard CRD)…"
+  k apply --server-side -f "https://github.com/kubernetes-sigs/gateway-api/releases/download/$GATEWAY_API_VERSION/standard-install.yaml" >/dev/null \
+    || die "Gateway API CRD не применились"
+
+  jump_up
+  agent_up || true
+  k -n kube-system rollout status deploy/coredns --timeout=180s >/dev/null || warn "coredns не готов"
+  k -n kube-system rollout status deploy/metrics-server --timeout=180s >/dev/null || warn "metrics-server не готов"
+  info "Готово."
+  if [[ "$(kubectl config current-context 2>/dev/null)" != "$CTX" ]]; then
+    warn "Текущий контекст kubectl — не $CTX. Для работы: kubectl config use-context $CTX"
+  fi
+  cmd_status
+}
+
+# ---- exam-like terminal (jump host) ------------------------------------------
+jump_up() {
+  info "Jump-хост $JUMP (терминал как на экзамене)…"
+  # rebuild the image (and recreate the container) whenever the jumphost build files change
+  local hash; hash="$( (cat "$LAB_DIR"/cluster/jumphost/{Dockerfile,bashrc,ssh_config}; echo mounts-v3) | sha256sum | cut -c1-12)"
+  if [[ "$(docker image inspect -f '{{index .Config.Labels "cka-lab.hash"}}' "$JUMP_IMAGE" 2>/dev/null)" != "$hash" ]]; then
+    docker build -q -t "$JUMP_IMAGE" --label "cka-lab.hash=$hash" --build-arg KUBECTL_VERSION="$K8S_VERSION" \
+      --build-arg HELM_VERSION="$HELM_VERSION" --build-arg YQ_VERSION="$YQ_VERSION" \
+      --build-arg UID="$(id -u)" "$LAB_DIR/cluster/jumphost" >/dev/null || { warn "образ jump-хоста не собрался"; return 1; }
+  fi
+  if [[ "$(docker inspect -f '{{index .Config.Labels "cka-lab.hash"}}' "$JUMP" 2>/dev/null)" != "$hash" ]] \
+     || ! docker ps --format '{{.Names}}' | grep -qx "$JUMP"; then
+    docker rm -f "$JUMP" >/dev/null 2>&1 || true
+    docker run -d --name "$JUMP" --hostname terminal --network kind --restart unless-stopped \
+      --memory 512m --cpus 1 -v "$WORK:/home/candidate/work" \
+      -v "$STATE/questions:/opt/cka/questions:ro" -v "$STATE/hints:/opt/cka/hints:ro" \
+      -v "$STATE/progress:/opt/cka/progress" -v "$STATE/rpc:/opt/cka/rpc" -v "$LAB_DIR/cluster/jumphost/bin:/opt/cka/bin:ro" "$JUMP_IMAGE" >/dev/null \
+      || { warn "jump-хост не запустился"; return 1; }
+  fi
+  # kubeconfig with the in-network API address (https://cka-control-plane:6443)
+  kind get kubeconfig --internal --name "$CLUSTER" | jump sh -c 'mkdir -p ~/.kube && cat > ~/.kube/config && chmod 600 ~/.kube/config'
+  jump sh -c 'test -f ~/.ssh/id_ed25519 || ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/id_ed25519'
+  local pub node; pub="$(jump cat .ssh/id_ed25519.pub)"
+  for node in "$CP" "$W"; do
+    on "$node" "install -d -m700 -o candidate -g candidate /home/candidate/.ssh &&
+      echo '$pub' > /home/candidate/.ssh/authorized_keys &&
+      chown candidate:candidate /home/candidate/.ssh/authorized_keys && chmod 600 /home/candidate/.ssh/authorized_keys"
+  done
+  jump ssh -o ConnectTimeout=5 controlplane true && jump ssh -o ConnectTimeout=5 node01 true \
+    || warn "ssh с jump-хоста на ноды не работает"
+}
+
+# ---- agent: lets the jump host run whitelisted ./lab commands (see lib/agent.sh) ----
+AGENT_UNIT="cka-lab-agent.service"
+agent_active() { systemctl --user is-active -q "$AGENT_UNIT" 2>/dev/null; }
+agent_up() {
+  local dir="$HOME/.config/systemd/user"
+  mkdir -p "$dir"
+  cat >"$dir/$AGENT_UNIT" <<EOF
+[Unit]
+Description=CKA lab agent (runs whitelisted ./lab commands for the jump host)
+
+[Service]
+ExecStart=$LAB_DIR/lib/agent.sh
+Restart=always
+RestartSec=2
+Environment=PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target
+EOF
+  systemctl --user daemon-reload
+  systemctl --user enable "$AGENT_UNIT" >/dev/null 2>&1
+  systemctl --user restart "$AGENT_UNIT" || { warn "агент не запустился: journalctl --user -u $AGENT_UNIT"; return 1; }
+}
+agent_down() { systemctl --user disable --now "$AGENT_UNIT" >/dev/null 2>&1 || true; }
+
+cmd_agent() {
+  case "${1:-}" in
+    stop) agent_down; echo "Агент остановлен." ;;
+    "") agent_up && systemctl --user --no-pager status "$AGENT_UNIT" | head -4 ;;
+    *) die "./lab agent [stop]" ;;
+  esac
+}
+
+cmd_shell() {
+  need_cluster
+  jump_up >/dev/null 2>&1 || jump_up      # cheap when nothing changed; shows warnings on failure
+  agent_active || warn "агент не запущен — команда lab в терминале не будет работать (./lab agent)"
+  exec docker exec -it -u candidate -w /home/candidate "$JUMP" bash
+}
+
+cmd_down() {
+  docker rm -f "$JUMP" >/dev/null 2>&1 || true
+  agent_down
+  cluster_exists || { info "Кластера нет"; return 0; }
+  kind delete cluster --name "$CLUSTER"
+  rm -f "$STATE"/active/* "$STATE"/questions/* "$STATE"/hints/* "$STATE"/progress/*
+}
+
+cmd_reset() {
+  cmd_down
+  rm -rf "${WORK:?}"/*
+  cmd_up
+}
+
+cmd_status() {
+  if ! cluster_exists; then echo "Кластер $CLUSTER: нет (./lab up)"; return; fi
+  echo "${c_bold}Кластер $CTX${c_off}"
+  if api_ok; then
+    k get nodes -o wide 2>/dev/null | awk '{printf "  %-20s %-9s %-14s %-9s %s\n", $1, $2, $3, $5, $6}'
+    local bad; bad="$(k get pods -A --no-headers 2>/dev/null | awk '$4!="Running" && $4!="Completed"')"
+    if [[ -n "$bad" ]]; then echo; echo "Поды не в Running:"; echo "$bad" | sed 's/^/  /'; fi
+  else
+    echo "  ${c_red}API-сервер недоступен${c_off}"
+  fi
+  echo
+  local a; a=$(ls "$STATE/active" 2>/dev/null)
+  if [[ -n "$a" ]]; then
+    echo "Активные задачи:"
+    for f in $a; do
+      ( load_task "$f"; echo "  $N  $TITLE  (идёт $(( ($(date +%s) - $(cat "$STATE/active/$f")) / 60 )) мин)" )
+    done
+  else
+    echo "Активных задач нет."
+  fi
+  [[ -f "$STATE/exam/start" ]] && { echo; echo "Идёт экзамен: ./lab exam status"; }
+  return 0
+}
+
+cmd_list() {
+  printf '%s\n' "${c_bold}№   Раздел                       Вес  Последний результат  Задача${c_off}"
+  local n last
+  for n in $(all_task_numbers); do
+    ( load_task "$n"
+      last="—"
+      [[ -f "$RESULTS" ]] && last="$(awk -F'\t' -v n="$N" '$2==n{r=$5"/"$6" ("substr($1,1,10)")"} END{print r}' "$RESULTS")"
+      [[ -z "$last" ]] && last="—"
+      local mark=""; [[ -f "$STATE/active/$N" ]] && mark=" ${c_yel}[активна]${c_off}"
+      [[ -n "$BROKEN" ]] && mark+=" ${c_yel}[⚠]${c_off}"
+      printf '%-3s %-28s %-4s %-20s %s%s\n' "$N" "$DOMAIN" "$WEIGHT" "$last" "$TITLE" "$mark"
+      [[ -n "$SUMMARY" ]] && printf '%s%58s%s%s\n' "$c_dim" "" "$SUMMARY" "$c_off" )
+  done
+}
+
+# ---- task commands ----------------------------------------------------------
+cmd_start() {
+  need_cluster; load_task "$1"
+  local log; log="$(log_of)"
+  {
+    echo "===== start $(date -Is)"
+    run_fn cleanup || true
+    echo "----- setup"
+  } >>"$log" 2>&1
+  echo "${c_dim}Готовлю задачу $N… (лог: .state/logs/$N.log)${c_off}" >&2
+  if ! run_fn setup >>"$log" 2>&1; then
+    echo "${c_red}Подготовка задачи $N упала — это проблема лаборатории, не твоя. Хвост лога:${c_off}" >&2
+    tail -15 "$log" >&2
+    return 1
+  fi
+  date +%s >"$STATE/active/$N"
+  rm -f "$STATE/progress/$N.hints"; render_hints
+  { header; task; } | sed 's/\x1b\[[0-9;]*m//g' >"$STATE/questions/$N.txt"
+  header; task; echo
+  echo "${c_dim}Условие ещё раз: question (в ./lab shell) или ./lab task $((10#$N)) · проверить: lab check $((10#$N))${c_off}"
+}
+
+# random task: prefer tasks never fully passed; skip 06 (irreversible) and BROKEN ones
+cmd_random() {
+  local want="" n
+  case "${1:-}" in
+    "") ;; ts|trouble*) want="Troubleshooting" ;; arch*|cluster*) want="Cluster Architecture" ;;
+    net*|svc*) want="Services & Networking" ;; work*|sched*) want="Workloads & Scheduling" ;;
+    stor*) want="Storage" ;; *) die "раздел: ts|arch|net|work|storage" ;;
+  esac
+  local fresh=() all=()
+  for n in $(all_task_numbers); do
+    [[ "$n" == 06 ]] && continue
+    local d b; d="$(load_task "$n"; echo "$DOMAIN")"; b="$(load_task "$n"; echo "$BROKEN")"
+    [[ -n "$b" ]] && continue
+    [[ -n "$want" && "$d" != "$want" ]] && continue
+    all+=("$n")
+    if ! [[ -f "$RESULTS" ]] || ! awk -F'\t' -v n="$n" '$2==n && $5==$6 && $6>0 {f=1} END{exit !f}' "$RESULTS"; then fresh+=("$n"); fi
+  done
+  (( ${#all[@]} )) || die "нет задач"
+  local pool=("${all[@]}"); (( ${#fresh[@]} )) && pool=("${fresh[@]}")
+  cmd_start "${pool[RANDOM % ${#pool[@]}]}"
+}
+
+cmd_task()     { load_task "$1"; header; task; }
+
+# Hint levels: hint() output split on lines "---" → .state/hints/NN.1, NN.2, …
+# (also mounted read-only into the jump host). Progress: .state/progress/NN.hints (shared with jump host).
+render_hints() {
+  rm -f "$STATE/hints/$N".*
+  hint | awk -v f="$STATE/hints/$N" 'BEGIN{k=1} /^---$/{k++; next} {print > (f "." k)}'
+}
+hints_used() { cat "$STATE/progress/$N.hints" 2>/dev/null || echo 0; }
+
+cmd_hint() {
+  load_task "$1"; render_hints
+  local total used i
+  total=$(ls "$STATE/hints/$N".* 2>/dev/null | wc -l)
+  used=$(hints_used)
+  if (( used < total )); then used=$((used + 1)); echo "$used" >"$STATE/progress/$N.hints"; fi
+  for (( i = 1; i <= used; i++ )); do
+    echo "${c_bold}Подсказка $i/$total к задаче $((10#$N))${c_off}"
+    cat "$STATE/hints/$N.$i"; echo
+  done
+  if (( used >= total )); then echo "${c_dim}Подсказок больше нет. Дальше — решение: ./lab solution $((10#$N))${c_off}"
+  else echo "${c_dim}Следующий уровень: ./lab hint $((10#$N))${c_off}"; fi
+}
+cmd_solution() { load_task "$1"; echo "${c_bold}Решение задачи $N${c_off}"; solution; }
+
+# run_check -> sets CK_PASS/CK_TOTAL; prints lines
+run_check() {
+  CK_PASS=0; CK_TOTAL=0; CK_FAILED=()
+  check
+}
+
+record() { # record <mode>
+  local dur=""
+  [[ -f "$STATE/active/$N" ]] && dur=$(( $(date +%s) - $(cat "$STATE/active/$N") ))
+  [[ -f "$RESULTS" ]] || printf 'date\ttask\ttitle\tdomain\tpassed\ttotal\tseconds\tmode\thints\n' >"$RESULTS"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -Is)" "$N" "$TITLE" "$DOMAIN" "$CK_PASS" "$CK_TOTAL" "$dur" "$1" "$(hints_used)" >>"$RESULTS"
+}
+
+in_exam() { [[ -f "$STATE/exam/plan" ]] && grep -qx "$1" "$STATE/exam/plan"; }
+
+cmd_check() {
+  need_cluster; load_task "$1"
+  echo "${c_bold}Проверка задачи $N: $TITLE${c_off}"
+  run_check
+  local col=$c_red; (( CK_PASS == CK_TOTAL )) && col=$c_grn
+  echo "${col}Счёт: $CK_PASS/$CK_TOTAL${c_off}"
+  local mode=practice; in_exam "$N" && mode=exam
+  record "$mode"
+  [[ -f "$STATE/active/$N" ]] && echo "${c_dim}Время с начала: $(( ($(date +%s) - $(cat "$STATE/active/$N")) / 60 )) мин · подсказок взято: $(hints_used)${c_off}"
+  (( CK_PASS == CK_TOTAL ))
+}
+
+cmd_clean() {
+  need_cluster; load_task "$1"
+  echo "${c_dim}Убираю задачу $N…${c_off}" >&2
+  { echo "===== clean $(date -Is)"; run_fn cleanup; } >>"$(log_of)" 2>&1 \
+    || { warn "cleanup завершился с ошибкой, см. .state/logs/$N.log"; }
+  rm -f "$STATE/active/$N" "$STATE/questions/$N.txt" "$STATE/progress/$N.hints" "$STATE/hints/$N".*
+  echo "Готово." >&2
+}
+
+cmd_ssh() {
+  need_cluster
+  case "${1:-}" in
+    cp|controlplane) exec docker exec -it "$CP" bash ;;
+    w|node01|worker) exec docker exec -it "$W" bash ;;
+    *) die "./lab ssh cp|w" ;;
+  esac
+}
+
+# ---- self-test (for lab maintenance, not for the student) -------------------
+# setup → check must FAIL → solve → check must PASS fully → cleanup. Nothing is recorded.
+cmd_selftest() {
+  need_cluster
+  local n rc=0 summary=()
+  for n in "$@"; do
+    ( load_task "$n"
+      declare -F solve >/dev/null || { echo "$N: нет solve()"; exit 2; }
+      log="$STATE/logs/selftest-$N.log"; : >"$log"
+      echo "${c_bold}── selftest $N: $TITLE${c_off}"
+      t0=$SECONDS
+      run_fn cleanup >>"$log" 2>&1 || true
+      if ! run_fn setup >>"$log" 2>&1; then echo "  setup FAILED (см. $log)"; exit 1; fi
+      CK_PASS=0; CK_TOTAL=0; check; before="$CK_PASS/$CK_TOTAL"
+      (( CK_PASS < CK_TOTAL )) || { echo "  ${c_red}check до решения прошёл полностью — задача не сломана${c_off}"; exit 1; }
+      if ! run_fn solve >>"$log" 2>&1; then echo "  solve FAILED (см. $log)"; fi
+      CK_PASS=0; CK_TOTAL=0; check; after="$CK_PASS/$CK_TOTAL"
+      [[ "${SELFTEST_KEEP:-0}" == 1 ]] || run_fn cleanup >>"$log" 2>&1 || echo "  cleanup FAILED (см. $log)"
+      ok=0; (( CK_PASS == CK_TOTAL )) && ok=1
+      echo "  до: $before  после: $after  $( ((ok)) && echo "${c_grn}OK${c_off}" || echo "${c_red}FAIL${c_off}")  ($((SECONDS-t0)) с)"
+      ((ok)) ) || rc=1
+  done
+  return $rc
+}
+
+# ---- exam mode --------------------------------------------------------------
+EXAM="$STATE/exam"
+
+exam_new() {
+  local count=10 upgrade=0 a
+  for a in "$@"; do
+    case "$a" in --with-upgrade) upgrade=1 ;; [0-9]*) count=$a ;; *) die "exam new [K] [--with-upgrade]";; esac
+  done
+  [[ -f "$EXAM/start" ]] && die "Экзамен уже идёт. ./lab exam end — завершить."
+  local pool; pool="$(mktemp)"
+  local n
+  for n in $(all_task_numbers); do
+    ( load_task "$n"; [[ -n "$BROKEN" ]] && exit 0
+      [[ "$N" == 06 && $upgrade == 0 ]] && exit 0
+      printf '%s\t%s\n' "$N" "$DOMAIN" ) >>"$pool"
+  done
+  # Curriculum weights (github.com/cncf/curriculum, CKA v1.37)
+  python3 - "$pool" "$count" >"$EXAM.plan.tmp" <<'PY' || { rm -f "$pool"; die "не удалось составить план"; }
+import sys, random, collections
+pool, k = sys.argv[1], int(sys.argv[2])
+w = {"Troubleshooting":30, "Cluster Architecture":25, "Services & Networking":20,
+     "Workloads & Scheduling":15, "Storage":10}
+by = collections.defaultdict(list)
+for line in open(pool):
+    n, d = line.rstrip("\n").split("\t"); by[d].append(n)
+k = min(k, sum(len(v) for v in by.values()))
+raw = {d: k*w[d]/100 for d in w if by[d]}
+alloc = {d: min(int(raw[d]), len(by[d])) for d in raw}
+for d in sorted(raw, key=lambda d: raw[d]-int(raw[d]), reverse=True):
+    if sum(alloc.values()) >= k: break
+    if alloc[d] < len(by[d]): alloc[d] += 1
+while sum(alloc.values()) < k:   # fill from any domain with spare tasks
+    for d in sorted(raw, key=lambda d: -w[d]):
+        if alloc[d] < len(by[d]) and sum(alloc.values()) < k: alloc[d] += 1
+picked = [n for d in alloc for n in random.sample(by[d], alloc[d])]
+random.shuffle(picked)
+print("\n".join(picked))
+PY
+  rm -f "$pool"
+  mkdir -p "$EXAM"; mv "$EXAM.plan.tmp" "$EXAM/plan"
+  local k; k=$(wc -l <"$EXAM/plan")
+  echo $(( k * 7 )) >"$EXAM/minutes"      # ~7 min per task, like 2h / ~17 tasks
+  date +%s >"$EXAM/start"
+  echo "${c_bold}Экзамен: $k задач, лимит $(cat "$EXAM/minutes") мин. Проходной балл 66%.${c_off}"
+  exam_status
+}
+
+exam_status() {
+  [[ -f "$EXAM/start" ]] || die "Экзамен не идёт (./lab exam new)"
+  local el=$(( ($(date +%s) - $(cat "$EXAM/start")) / 60 )) lim; lim=$(cat "$EXAM/minutes")
+  echo "Прошло: $el мин из $lim (осталось $(( lim - el )))"
+  local i=0 n
+  while read -r n; do
+    i=$((i+1))
+    ( load_task "$n"
+      st="не начата"; [[ -f "$STATE/active/$N" ]] && st="в работе"
+      r="$(awk -F'\t' -v n="$N" -v s="$(date -d @"$(cat "$EXAM/start")" -Is)" '$2==n && $8=="exam" && $1>=s{r=$5"/"$6} END{print r}' "$RESULTS" 2>/dev/null)"
+      [[ -n "$r" ]] && st="$st, последний check $r"
+      printf '  %2d) задача %s  [%s, вес %s]  %s\n' "$i" "$N" "$DOMAIN" "$WEIGHT" "$st" )
+  done <"$EXAM/plan"
+}
+
+exam_end() {
+  [[ -f "$EXAM/start" ]] || die "Экзамен не идёт"
+  local el=$(( ($(date +%s) - $(cat "$EXAM/start")) / 60 ))
+  local tmp; tmp="$(mktemp)"
+  local n
+  while read -r n; do
+    ( load_task "$n"
+      if [[ -f "$STATE/active/$N" ]]; then
+        echo "${c_bold}── $N: $TITLE${c_off}" >&2
+        run_check >&2
+        record exam
+      else
+        CK_PASS=0; CK_TOTAL=1
+      fi
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$N" "$DOMAIN" "$WEIGHT" "$CK_PASS" "$CK_TOTAL" "$TITLE" ) >>"$tmp"
+  done <"$EXAM/plan"
+  echo
+  echo "${c_bold}Итог экзамена (время: $el из $(cat "$EXAM/minutes") мин)${c_off}"
+  awk -F'\t' -v g="$c_grn" -v r="$c_red" -v o="$c_off" '
+    { got=$3*$4/$5; tot+=$3; sum+=got
+      printf "  %s  %-24s вес %-2s  %s/%s  %5.1f  %s\n", $1, $2, $3, $4, $5, got, $6 }
+    END { p = tot ? 100*sum/tot : 0
+      printf "\nРезультат: %.1f / %d = %s%.0f%%%s  (проходной 66%%) — %s\n", sum, tot, (p>=66?g:r), p, o, (p>=66?"СДАН":"НЕ СДАН") }' "$tmp"
+  rm -f "$tmp"
+  mv "$EXAM" "$STATE/exam-$(date +%Y%m%d-%H%M%S)"
+  echo "${c_dim}Активные задачи не очищены: ./lab clean N или ./lab reset${c_off}"
+}
+
+cmd_exam() {
+  case "${1:-status}" in
+    new) shift; exam_new "$@" ;;
+    status) exam_status ;;
+    end|finish) exam_end ;;
+    *) die "./lab exam [new [K] [--with-upgrade] | status | end]" ;;
+  esac
+}
+
+# ---- dispatch ---------------------------------------------------------------
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  up) cmd_up ;;
+  down) cmd_down ;;
+  reset) cmd_reset ;;
+  status) cmd_status ;;
+  list|ls) cmd_list ;;
+  start) cmd_start "${1:-}" ;;
+  random) cmd_random "${1:-}" ;;
+  task) cmd_task "${1:-}" ;;
+  check) cmd_check "${1:-}" ;;
+  hint) cmd_hint "${1:-}" ;;
+  solution) cmd_solution "${1:-}" ;;
+  clean) cmd_clean "${1:-}" ;;
+  exam) cmd_exam "$@" ;;
+  ssh) cmd_ssh "${1:-}" ;;
+  shell) cmd_shell ;;
+  agent) cmd_agent "${1:-}" ;;
+  _selftest) cmd_selftest "$@" ;;
+  ""|-h|--help|help) usage ;;
+  *) usage; exit 1 ;;
+esac

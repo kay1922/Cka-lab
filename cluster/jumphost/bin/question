@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Show the task text(s) issued by ./lab start (read-only mount of .state/questions).
+#   question     — the most recently issued task in full (+ list of the other active ones)
+#   question N   — task N
+Q=/opt/cka/questions
+if [[ -n "${1:-}" ]]; then
+  f="$Q/$(printf '%02d' "$((10#$1))").txt"
+  [[ -f "$f" ]] && exec cat "$f"
+  echo "Задача $1 не выдана (выдаёт ./lab start N)." >&2; exit 1
+fi
+mapfile -t files < <(ls -t "$Q"/*.txt 2>/dev/null)   # newest first
+if (( ${#files[@]} == 0 )); then echo "Активных задач нет. Выдать: lab start N или lab random (список: lab list)."; exit 0; fi
+cat "${files[0]}"
+if (( ${#files[@]} > 1 )); then
+  echo
+  echo "Другие активные задачи (question N — показать условие):"
+  for f in "${files[@]:1}"; do printf '  %s  %s\n' "$(basename "$f" .txt)" "$(head -1 "$f" | sed 's/^━━━ Задача [0-9]*: //')"; done
+fi

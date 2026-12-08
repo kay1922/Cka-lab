@@ -1,0 +1,9 @@
+# kind cluster for CKA practice. Node image is set by ./lab up (lib/common.sh: NODE_IMAGE).
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  disableDefaultCNI: true      # Calico instead of kindnet
+  podSubnet: 10.244.0.0/16
+nodes:
+- role: control-plane
+- role: worker

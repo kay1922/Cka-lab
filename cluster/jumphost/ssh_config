@@ -1,0 +1,10 @@
+Host controlplane
+  HostName cka-control-plane
+Host node01
+  HostName cka-worker
+Host *
+  User candidate
+  IdentityFile ~/.ssh/id_ed25519
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  LogLevel ERROR
